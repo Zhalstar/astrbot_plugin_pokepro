@@ -32,6 +32,8 @@ class PokeproPlugin(Star):
     @filter.command("戳", alias={"戳我", "戳全体成员"})
     async def on_poke_cmd(self, event: AiocqhttpMessageEvent):
         """戳 @某人/我/全体成员"""
+        if not isinstance(event, AiocqhttpMessageEvent):
+            return
         msg = event.message_str
         end = msg.split()[-1]
         times = self._normalize_poke_times(end if end.isdigit() else 1)
@@ -44,8 +46,13 @@ class PokeproPlugin(Star):
         target_ids: list[str] = get_ats(event)
         if "我" in msg:
             target_ids.append(event.get_sender_id())
-        if "全体成员" in msg and is_admin:
+        if "全体成员" in msg:
+            if not is_admin or not gid:
+                event.stop_event()
+                return
             target_ids = [str(mid) for mid in await get_member_ids(event)]
+        if not target_ids and (not is_admin or not gid):
+            target_ids = [event.get_sender_id()]
         if not target_ids:
             result: dict = await event.bot.get_group_msg_history(group_id=int(gid))
             messages = result.get("messages", [])
@@ -132,6 +139,8 @@ class PokeproPlugin(Star):
     @filter.event_message_type(filter.EventMessageType.ALL)
     async def on_message(self, event: AiocqhttpMessageEvent):
         """监听消息"""
+        if not isinstance(event, AiocqhttpMessageEvent):
+            return
         # 收到自己被戳的事件
         if self.cfg.on_poke:
             async for msg in self.get_poke_handler.handle(event):
