@@ -132,6 +132,8 @@ class PokeproPlugin(Star):
     @filter.event_message_type(filter.EventMessageType.ALL)
     async def on_message(self, event: AiocqhttpMessageEvent):
         """监听消息"""
+        if not isinstance(event, AiocqhttpMessageEvent):
+            return
         # 收到自己被戳的事件
         if self.cfg.on_poke:
             async for msg in self.get_poke_handler.handle(event):
