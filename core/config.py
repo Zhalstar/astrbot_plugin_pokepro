@@ -2,6 +2,7 @@
 from __future__ import annotations
 
 import random
+import re
 from collections.abc import Mapping, MutableMapping
 from pathlib import Path
 from types import MappingProxyType
@@ -139,6 +140,12 @@ class PluginConfig(ConfigNode):
 
     def __init__(self, cfg: AstrBotConfig, context: Context):
         super().__init__(cfg)
+        # Older installations stored the keyword list as comma-separated text.
+        if isinstance(self.poke_keywords, str):
+            self.poke_keywords = [
+                word.strip() for word in re.split(r"[,，\n]", self.poke_keywords)
+                if word.strip()
+            ]
         self.context = context
 
         self.root_dir = Path(get_astrbot_root())
