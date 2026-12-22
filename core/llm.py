@@ -18,6 +18,7 @@ def parse_poke_text(raw_message: dict) -> tuple[str, str]:
         return "戳了戳", ""
 
     action_parts = []
+    image_action = ""
     suffix_parts = []
     qq_count = 0
     for item in raw_info:
@@ -26,7 +27,16 @@ def parse_poke_text(raw_message: dict) -> tuple[str, str]:
         if item.get("type") == "qq":
             qq_count += 1
             continue
-        # 部分 OneBot 实现省略后缀的 type；明确标为图片等的节点仍要跳过。
+        if item.get("type") == "img" and qq_count < 2:
+            # 文字动作优先；不要把图片链接或文件名当作动作。
+            for key in ("txt", "alt", "summary", "desc", "title"):
+                value = item.get(key)
+                if isinstance(value, str) and value.strip():
+                    image_action = " ".join(value.split())
+                    break
+            image_action = image_action or "（图片动作未知）"
+            continue
+        # 部分 OneBot 实现省略后缀的 type。
         if item.get("type", "nor") != "nor":
             continue
         text = item.get("txt")
@@ -37,7 +47,7 @@ def parse_poke_text(raw_message: dict) -> tuple[str, str]:
         else:
             action_parts.append(text)
 
-    action = " ".join("".join(action_parts).split()) or "戳了戳"
+    action = " ".join("".join(action_parts).split()) or image_action or "戳了戳"
     suffix = " ".join("".join(suffix_parts).split())
     return action[:64], suffix[:256]
 

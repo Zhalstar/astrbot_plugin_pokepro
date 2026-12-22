@@ -90,6 +90,12 @@ class LLMConfig(ConfigNode):
     weight: int
     template: str
 
+    def __init__(self, data: MutableMapping[str, Any]):
+        # 旧配置没有这些字段；保留用户显式关闭的选项。
+        data.setdefault("read_sent_pokes", True)
+        data.setdefault("observe_group_pokes", True)
+        super().__init__(data)
+
 
 class FaceConfig(ConfigNode):
     weight: int

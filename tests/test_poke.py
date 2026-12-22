@@ -1,6 +1,7 @@
 """Offline regression tests: python -m unittest discover -s tests"""
 
 import asyncio
+import copy
 import sys
 import unittest
 from importlib.util import module_from_spec, spec_from_file_location
@@ -37,7 +38,7 @@ def load_plugin():
     stubs[event_module].AiocqhttpMessageEvent = OneBotEvent
     for name in (
         "command", "llm_tool", "event_message_type", "platform_adapter_type",
-        "on_llm_request",
+        "on_llm_request", "on_waiting_llm_request",
     ):
         getattr(stubs["astrbot.api.event"].filter, name).return_value = lambda fn: fn
     with patch.dict(sys.modules, {**stubs, spec.name: plugin}):
@@ -54,7 +55,7 @@ class PokeTests(unittest.IsolatedAsyncioTestCase):
             "post_type": "notice", "notice_type": "notify", "sub_type": "poke",
             "target_id": 1, "self_id": 1, "user_id": 2,
             "raw_info": [
-                {"type": "qq"}, {"type": "img"}, {"type": "qq"},
+                {"type": "qq"}, {"type": "img", "alt": "戳了戳"}, {"type": "qq"},
                 {"type": "img", "txt": "忽略"}, {"txt": "的帽子"},
             ],
         }
@@ -71,7 +72,7 @@ class PokeTests(unittest.IsolatedAsyncioTestCase):
         event.bot = Mock()
         event.bot.get_stranger_info = AsyncMock(return_value={"nickname": "小明"})
         event.request_llm = Mock(side_effect=SimpleNamespace)
-        cfg = Mock(poke_cd=0, group_poke_cd=0, poke_max_times=1)
+        cfg = Mock(poke_cd=0, group_poke_cd=0, poke_max_times=1, poke_interval=0)
         cfg.llm = SimpleNamespace(
             always_reply=True, template="", poke_tool_targets=["3"],
             read_sent_pokes=False, observe_group_pokes=True,
@@ -82,9 +83,34 @@ class PokeTests(unittest.IsolatedAsyncioTestCase):
         self.bot.observations = plugin.PokeObservations()
         self.addAsyncCleanup(self.bot.terminate)
         self.bot.sender = AsyncMock()
+        self.bot.sender.cfg = cfg
         self.bot.sender.client_send.return_value = 1
         self.handler = plugin.GetPokeHandler(Mock(), cfg, self.bot.sender)
         self.handler.llm.get_conversation = AsyncMock(return_value=None)
+
+    def test_listener_defaults_on_upgrade_respect_explicit_false(self):
+        config = plugin.PluginConfig.__init__.__globals__["LLMConfig"]
+        data = {"template": "old", "weight": 10}
+        llm = config(data)
+        self.assertIs(llm.read_sent_pokes, True)
+        self.assertIs(llm.observe_group_pokes, True)
+        self.assertEqual(llm.template, "old")
+        data.update(read_sent_pokes=False, observe_group_pokes=False)
+        llm = config(data)
+        self.assertIs(llm.read_sent_pokes, False)
+        self.assertIs(llm.observe_group_pokes, False)
+
+    async def test_image_action_uses_description_or_explicit_unknown(self):
+        image = self.raw["raw_info"][1]
+        for metadata, expected in (
+            ({"summary": " 碰了碰 "}, "碰了碰"),
+            ({"txt": "敲了敲"}, "敲了敲"),
+            ({"url": "unused"}, "（图片动作未知）"),
+        ):
+            image.clear()
+            image.update(type="img", **metadata)
+            text = await self.handler.llm.build_prompt(self.event, "{action}|{suffix}")
+            self.assertEqual(text, expected + "|的帽子")
 
     async def test_suffix_without_type_and_blank_template(self):
         for template in ("", "  ", None):
@@ -221,6 +247,7 @@ class PokeTests(unittest.IsolatedAsyncioTestCase):
             await receive(dict(raw, target_id=4))
             await receive(dict(raw, group_id=8))
             await receive(dict(raw, user_id=2))
+            await receive(dict(raw, time=1))
             raw["raw_info"] = [
                 {"type": "qq"}, {"type": "nor", "txt": "拍了拍"},
                 {"type": "qq", "nm": "乙"}, {"txt": "的书包"},
@@ -290,3 +317,113 @@ class PokeTests(unittest.IsolatedAsyncioTestCase):
         obs.observe(self.event.bot, dict(self.raw, group_id=7, target_id=3))
         obs.TTL = 0
         self.assertEqual(await obs.take(self.event), [])
+
+    def queue_group_poke(self, **overrides):
+        self.event.get_group_id.return_value = "7"
+        raw = dict(self.raw, group_id=7, target_id=3)
+        raw.update(overrides)
+        self.bot.observations.observe(self.event.bot, raw)
+
+    async def test_synthetic_command_takes_context_without_enabling_tools(self):
+        self.queue_group_poke()
+        self.extras["is_poked"] = True
+        request = SimpleNamespace(prompt="命令", func_tool=object(), system_prompt="")
+        await self.bot.reserve_poke_context(self.event)
+        await self.bot.restrict_poke_reply(self.event, request)
+        self.assertIn("的帽子", request.prompt)
+        self.assertIsNone(request.func_tool)
+        self.assertEqual(await self.bot.observations.take(self.event), [])
+
+    async def test_replayed_notices_do_not_displace_other_pokes(self):
+        self.queue_group_poke(time=1)
+        for _ in range(8):
+            self.queue_group_poke(time=2)
+        self.queue_group_poke(notice_id="a", time=3)
+        self.queue_group_poke(notice_id="a", time=4)
+        self.queue_group_poke(notice_id="b", time=3)
+        self.assertEqual(len(await self.bot.observations.take(self.event)), 4)
+        self.queue_group_poke(time=2)
+        self.assertEqual(await self.bot.observations.take(self.event), [])
+
+    async def test_cancel_during_resolution_preserves_context(self):
+        obs = self.bot.observations
+        self.queue_group_poke()
+        started = asyncio.Event()
+
+        async def stall(*args):
+            started.set()
+            await asyncio.Future()
+
+        with patch.object(obs, "_describe", side_effect=stall):
+            task = asyncio.create_task(obs.take(self.event))
+            await asyncio.wait_for(started.wait(), 1)
+            self.queue_group_poke(notice_id="second")
+            task.cancel()
+            with self.assertRaises(asyncio.CancelledError):
+                await task
+        self.assertEqual(len(await obs.take(copy.copy(self.event))), 2)
+
+    async def test_later_request_finishes_first_without_stealing_context(self):
+        self.queue_group_poke()
+        self.raw["post_type"] = "message"
+        first = self.event
+        second = copy.copy(first)
+        first.created_at, second.created_at = 1, 2
+        await self.bot.reserve_poke_context(first)
+        nodes = [*self.raw["raw_info"][:-1], {"txt": "的书包"}]
+        self.queue_group_poke(post_type="notice", notice_id="second", raw_info=nodes)
+        await self.bot.reserve_poke_context(second)
+        obs = self.bot.observations
+        [later] = await obs.take(second)
+        [earlier] = await obs.take(first)
+        self.assertTrue(later.endswith("的书包"))
+        self.assertTrue(earlier.endswith("的帽子"))
+        self.assertEqual(await obs.take(first), [])
+
+    async def test_send_timeout_with_or_without_receipt_listener(self):
+        obs = self.bot.observations
+        obs.SEND_TIMEOUT = 0.01
+        self.raw["post_type"] = "message"
+
+        async def hang(*args, **kwargs):
+            await asyncio.Future()
+
+        self.bot.sender.client_send.side_effect = hang
+        for enabled in (False, True):
+            self.bot.cfg.llm.read_sent_pokes = enabled
+            result = await asyncio.wait_for(self.bot.llm_poke_user(self.event, "3"), 1)
+            self.assertIn("发送超时", result)
+            self.assertFalse(obs._pending)
+
+    async def test_background_send_overlapping_tool_is_not_claimed(self):
+        obs = self.bot.observations
+        self.bot.cfg.llm.read_sent_pokes = True
+        sender = plugin.PokeSender(self.bot.cfg, obs)
+        client = self.event.bot
+        client.friend_poke = AsyncMock()
+
+        async def send(*args, **kwargs):
+            await sender.event_send(self.event, target_ids=["3"])
+            raw = dict(self.raw, user_id=1, target_id=3)
+            obs.observe(client, raw, outgoing=True)
+            return 1
+
+        self.bot.sender.client_send.side_effect = send
+        result = await obs.send_and_wait(self.bot.sender, client, "1", "", 3, 1)
+        self.assertEqual(result, (1, None))
+        self.event.get_sender_id.return_value = "3"
+        self.assertEqual(len(await obs.take(self.event)), 1)
+
+    async def test_delayed_receipt_cannot_complete_next_send(self):
+        obs = self.bot.observations
+        obs.TIMEOUT = 0.01
+        client = self.event.bot
+        args = (self.bot.sender, client, "1", "", 3, 1)
+        self.assertEqual(await obs.send_and_wait(*args), (1, None))
+
+        async def send(*args, **kwargs):
+            obs.observe(client, dict(self.raw, user_id=1, target_id=3), outgoing=True)
+            return 1
+
+        self.bot.sender.client_send.side_effect = send
+        self.assertEqual(await obs.send_and_wait(*args), (1, None))

@@ -9,11 +9,13 @@ from astrbot.core.platform.sources.aiocqhttp.aiocqhttp_message_event import (
 )
 
 from .config import PluginConfig
+from .observations import PokeObservations
 
 
 class PokeSender:
-    def __init__(self, config: PluginConfig):
+    def __init__(self, config: PluginConfig, observations: PokeObservations):
         self.cfg = config
+        self.observations = observations
 
     # ========= 内部工具 =========
 
@@ -77,6 +79,7 @@ class PokeSender:
             target_ids=target_ids,
             group_id=event.get_group_id(),
             times=times,
+            event_bot_id=event.get_self_id(),
         )
 
     async def client_send(
@@ -86,6 +89,7 @@ class PokeSender:
         target_ids: Sequence[str | int],
         group_id: str | int | None = None,
         times: int = 1,
+        event_bot_id: str | int | None = None,
     ) -> int:
         """Send pokes through a OneBot client.
 
@@ -94,6 +98,7 @@ class PokeSender:
             target_ids: QQ user IDs to poke.
             group_id: QQ group ID, or None for private pokes.
             times: Number of attempts per user.
+            event_bot_id: Bot ID for non-tool sends originating from an event.
 
         Returns:
             Number of successfully sent pokes.
@@ -102,6 +107,8 @@ class PokeSender:
         for tid in target_ids:
             for _ in range(times):
                 try:
+                    if event_bot_id is not None and self.cfg.llm.read_sent_pokes:
+                        self.observations.background_send(client, event_bot_id, group_id, tid)
                     await self.poke_func(
                         client=client,
                         user_id=tid,

@@ -3,7 +3,8 @@
 import asyncio
 import time
 from collections import OrderedDict, deque
-from dataclasses import dataclass
+from dataclasses import dataclass, field
+from weakref import WeakKeyDictionary
 
 from astrbot.api import logger
 
@@ -16,7 +17,7 @@ def _id(value) -> str:
     return value if value.isdecimal() and value != "0" else ""
 
 
-@dataclass(frozen=True)
+@dataclass(frozen=True, eq=False)
 class Observation:
     at: float
     sender: str
@@ -50,14 +51,32 @@ class Observation:
         return cls(time.monotonic(), sender, target, action, suffix, (names[0], names[1]))
 
 
+@dataclass
+class History:
+    pokes: deque = field(default_factory=lambda: deque(maxlen=5))
+    reservations: WeakKeyDictionary = field(default_factory=WeakKeyDictionary)
+    lock: asyncio.Lock = field(default_factory=asyncio.Lock)
+
+
+@dataclass
+class SendWindow:
+    started: int
+    expires: float
+    remaining: int
+    receipt: asyncio.Future | None
+
+
 class PokeObservations:
     NOTICE = "notice.notify.poke"
     TTL = 120
     TIMEOUT = 3
+    SEND_TIMEOUT = 5
 
     def __init__(self):
         self._listeners = {}
         self._pending = {}
+        self._sends = OrderedDict()
+        self._seen = OrderedDict()
         self._recent = OrderedDict()
 
     def watch(self, client):
@@ -79,7 +98,61 @@ class PokeObservations:
             if not future.done():
                 future.set_result(None)
         self._pending.clear()
+        self._sends.clear()
+        self._seen.clear()
         self._recent.clear()
+
+    def _duplicate(self, key, raw, poke):
+        delivery = raw.get("notice_id") or raw.get("event_id") or raw.get("message_id")
+        stamp = raw.get("time")
+        # NapCat 通常只上报秒级 time。无 ID 和时间的适配器只做短时去重。
+        identity = (str(delivery),) if delivery else (
+            str(stamp), poke.action, poke.suffix, poke.names
+        )
+        fingerprint = (key, poke.sender, identity)
+        if self._seen.get(fingerprint, 0) > poke.at:
+            return True
+        self._seen[fingerprint] = poke.at + (self.TTL if delivery or stamp else 1)
+        self._seen.move_to_end(fingerprint)
+        if len(self._seen) > 1024:
+            self._seen.popitem(last=False)
+        return False
+
+    def _begin_send(self, key, count, receipt=None):
+        """OneBot 通知没有 API echo。多个发送尚未结清时，不猜测归属。"""
+        now = time.monotonic()
+        previous = self._sends.get(key)
+        if previous and previous.expires > now:
+            count += previous.remaining
+            for waiter in (previous.receipt, receipt):
+                if waiter is not None and not waiter.done():
+                    waiter.set_result(None)
+            receipt = None
+        self._sends[key] = SendWindow(int(time.time()), now + self.TTL, count, receipt)
+        self._sends.move_to_end(key)
+        if len(self._sends) > 1024:
+            self._sends.popitem(last=False)
+
+    def background_send(self, client, bot, group, target):
+        """命令、反戳、跟戳和关键词发送均在调用 API 前登记。"""
+        self.watch(client)
+        self._begin_send((client, _id(bot), _id(group), _id(target)), 1)
+
+    def _claim(self, key, raw, poke):
+        window = self._sends.get(key)
+        if not window or window.expires <= poke.at:
+            return False
+        stamp = raw.get("time")
+        if stamp is not None and (not str(stamp).isdecimal() or int(stamp) < window.started):
+            return False
+        window.remaining -= 1
+        if not window.remaining:
+            del self._sends[key]
+        if window.receipt is None:
+            return False
+        if not window.receipt.done():
+            window.receipt.set_result(poke)
+        return True
 
     def observe(self, client, raw, *, outgoing=False):
         poke = Observation.parse(raw)
@@ -93,33 +166,65 @@ class PokeObservations:
 
         # 同一平台的多个机器人、不同群和不同私聊对象均隔离。
         key = (client, bot, group, poke.target)
+        if self._duplicate(key, raw, poke):
+            return
         logger.debug(
             "[PokePro] %s：raw_info=%s，含后缀=%s",
             "主动戳回执" if outgoing else "群友互戳",
             bool(raw.get("raw_info")), bool(raw.get("raw_info") and poke.suffix),
         )
-        if outgoing and key in self._pending:
-            future = self._pending[key]
-            if not future.done():
-                future.set_result(poke)
+        if outgoing and self._claim(key, raw, poke):
             return
 
         scope = (client, bot, group, "" if group else poke.target)
-        queue = self._recent.setdefault(scope, deque(maxlen=5))
-        queue.append(poke)
+        history = self._recent.setdefault(scope, History())
+        history.pokes.append(poke)
         self._recent.move_to_end(scope)
         if len(self._recent) > 128:
             self._recent.popitem(last=False)
 
-    async def take(self, event):
-        """只将同一群或同一私聊的近期互动交给下一次模型请求。"""
-        client = event.bot
+    @staticmethod
+    def _scope(event):
         bot, group = _id(event.get_self_id()), _id(event.get_group_id())
         peer = "" if group else _id(event.get_sender_id())
-        scope = (client, bot, group, peer)
-        cutoff = time.monotonic() - self.TTL
-        pokes = [p for p in self._recent.pop(scope, ()) if p.at >= cutoff]
-        return await self._describe(client, bot, group, pokes)
+        return event.bot, bot, group, peer
+
+    def reserve(self, event):
+        """在模型排队时记录事件顺序，不等异步请求钩子处理完再抢占队列。"""
+        history = self._recent.get(self._scope(event))
+        if history and history.pokes:
+            history.reservations.setdefault(
+                event, (getattr(event, "created_at", time.time()), time.monotonic())
+            )
+
+    async def take(self, event):
+        """同会话按事件顺序消费；解析失败或取消时保留尚未交付的记录。"""
+        client, bot, group, peer = self._scope(event)
+        history = self._recent.get((client, bot, group, peer))
+        if not history or not history.pokes:
+            return []
+        self.reserve(event)
+        try:
+            async with history.lock:
+                order, until = history.reservations[event]
+                cutoff = time.monotonic() - self.TTL
+                earlier = max(
+                    (at for created, at in history.reservations.values()
+                     if (created, at) < (order, until)),
+                    default=0,
+                )
+                pokes = [
+                    p for p in history.pokes if p.at >= cutoff and earlier < p.at <= until
+                ]
+                lines = await self._describe(client, bot, group, pokes)
+                # 解析昵称期间可能又收到通知，不能清空整条队列。
+                history.pokes = deque(
+                    (p for p in history.pokes if p.at >= cutoff and p not in pokes),
+                    maxlen=5,
+                )
+                return lines
+        finally:
+            history.reservations.pop(event, None)
 
     @staticmethod
     async def _describe(client, bot, group, pokes):
@@ -146,6 +251,25 @@ class PokeObservations:
             for p in pokes
         ]
 
+    async def send_tool(self, sender, client, group, target, times, *, key=None):
+        # 包含配置允许的连戳间隔（最多每次 3 秒），不无限等待 OneBot。
+        interval = min(3.0, max(0.0, float(sender.cfg.poke_interval)))
+
+        async def transmit():
+            # wait_for 可能先让出事件循环；紧贴实际发送登记，避免认领发送前的通知。
+            if key is not None:
+                self._begin_send(key, times, self._pending[key])
+            return await sender.client_send(
+                client, target_ids=[target], group_id=group, times=times
+            )
+
+        try:
+            return await asyncio.wait_for(
+                transmit(), timeout=self.SEND_TIMEOUT + interval * times
+            )
+        except asyncio.TimeoutError as exc:
+            raise TimeoutError("OneBot 发送超时，实际发送次数未知，请勿自动重试") from exc
+
     async def send_and_wait(self, sender, client, bot, group, target, times):
         """先登记再发送，兼容回执先于 API 返回的情况。相同目标不并发认领。"""
         self.watch(client)
@@ -154,9 +278,7 @@ class PokeObservations:
             raise ValueError("该会话正在等待同一目标的戳一戳回执，请勿重复发送")
         future = self._pending[key] = asyncio.get_running_loop().create_future()
         try:
-            sent = await sender.client_send(
-                client, target_ids=[target], group_id=group, times=times
-            )
+            sent = await self.send_tool(sender, client, group, target, times, key=key)
             if not sent:
                 return sent, None
             try:
@@ -166,6 +288,10 @@ class PokeObservations:
                 return sent, None
         finally:
             self._pending.pop(key, None)
+            window = self._sends.get(key)
+            if window and window.receipt is future:
+                # 超时、取消、连戳的未返回部分仍可能迟到，保留未结清计数。
+                window.receipt = None
             if not future.done():
                 future.cancel()
         if poke is None:
