@@ -83,6 +83,7 @@ class AntiPokeConfig(ConfigNode):
 
 
 class LLMConfig(ConfigNode):
+    always_reply: bool
     weight: int
     template: str
 
