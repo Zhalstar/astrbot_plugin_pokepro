@@ -1,4 +1,5 @@
 from astrbot.api import logger
+from astrbot.api.provider import ProviderRequest
 from astrbot.core.platform.sources.aiocqhttp.aiocqhttp_message_event import (
     AiocqhttpMessageEvent,
 )
@@ -6,6 +7,8 @@ from astrbot.core.star.context import Context
 
 from .config import PluginConfig
 from .utils import get_nickname
+
+POKE_REPLY = "pokepro:poke_reply"
 
 
 def parse_poke_text(raw_message: dict) -> tuple[str, str]:
@@ -23,7 +26,8 @@ def parse_poke_text(raw_message: dict) -> tuple[str, str]:
         if item.get("type") == "qq":
             qq_count += 1
             continue
-        if item.get("type") != "nor":
+        # 部分 OneBot 实现省略后缀的 type；明确标为图片等的节点仍要跳过。
+        if item.get("type", "nor") != "nor":
             continue
         text = item.get("txt")
         if not isinstance(text, str):
@@ -42,6 +46,15 @@ class LLMService:
     def __init__(self, context: Context, config: PluginConfig):
         self.context = context
         self.cfg = config
+
+    async def request_reply(
+        self, event: AiocqhttpMessageEvent, template: str
+    ) -> ProviderRequest:
+        """标记普通和禁言反馈请求，供框架装配完工具后统一限制。"""
+        prompt = await self.build_prompt(event, template)
+        conversation = await self.get_conversation(event)
+        event.set_extra(POKE_REPLY, True)
+        return event.request_llm(prompt=prompt, conversation=conversation)
 
     async def get_conversation(self, event: AiocqhttpMessageEvent):
         """获取或创建当前会话的 conversation 对象"""

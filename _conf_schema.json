@@ -74,9 +74,15 @@
         "items": {
             "always_reply": {
                 "description": "每次都请求 LLM",
-                "hint": "开启后，每次被戳通过冷却检查都会请求一次 LLM，再按权重最多附加一种互动：反戳、QQ 表情、表情包或语音。禁言和命令不参与。请填写下方提示模板。",
+                "hint": "开启后，每次被戳通过冷却检查都会请求一次 LLM，再按权重最多附加一种互动：反戳、QQ 表情、表情包或语音。禁言和命令不参与。模板留空时使用内置提示。",
                 "type": "bool",
                 "default": false
+            },
+            "poke_tool_targets": {
+                "description": "LLM 主动戳授权目标",
+                "hint": "仅允许 AstrBot 管理员消息或具有管理员权限的定时任务通过 llm_poke_user 戳列表中的 QQ 号，每项填一个号码。留空禁用该工具的发送能力。被戳通知不能调用工具；不影响按权重反戳。",
+                "type": "list",
+                "default": []
             },
             "weight": {
                 "description": "触发权重",
@@ -92,7 +98,7 @@
             "template": {
                 "description": "llm提示模板",
                 "type": "text",
-                "hint": "触发llm回复时, llm的提示模板",
+                "hint": "支持 {username}、{user_id}、{scene}、{action}、{suffix}、{poke_text}。使用 {poke_text} 可包含完整的动作及自定义后缀。",
                 "default": "{username} 戳了你一下, 请你用一句话回复一下, 确保符合人设的同时夹带生气甚至愤怒的情绪, 考虑上下文, 确保通顺不突兀"
             }
         }

@@ -84,6 +84,7 @@ class AntiPokeConfig(ConfigNode):
 
 class LLMConfig(ConfigNode):
     always_reply: bool
+    poke_tool_targets: list[str]
     weight: int
     template: str
 

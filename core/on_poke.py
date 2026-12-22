@@ -118,13 +118,12 @@ class GetPokeHandler:
     async def respond_llm(self, event: AiocqhttpMessageEvent):
         """调用llm回复"""
         template = self.cfg.llm.template
-        if not template:
-            logger.info("[戳一戳] llm提示模板为空，跳过llm回复")
-            yield None
-            return
-        prompt = await self.llm.build_prompt(event, template)
-        conversation = await self.llm.get_conversation(event)
-        yield event.request_llm(prompt=prompt, conversation=conversation)
+        if not template or not template.strip():
+            if not self.always_reply:
+                logger.info("[戳一戳] llm提示模板为空，跳过llm回复")
+                return
+            template = "请用一句话自然回应这次戳一戳：{poke_text}"
+        yield await self.llm.request_reply(event, template)
 
     async def respond_face(self, event: AiocqhttpMessageEvent):
         """回复emoji(QQ表情)"""
@@ -179,9 +178,7 @@ class GetPokeHandler:
                 logger.info("[戳一戳] 禁言提示模板为空，跳过llm回复")
                 yield None
                 return
-            prompt = await self.llm.build_prompt(event, template)
-            conversation = await self.llm.get_conversation(event)
-            yield event.request_llm(prompt=prompt, conversation=conversation)
+            yield await self.llm.request_reply(event, template)
 
     async def respond_cmd(self, event: AiocqhttpMessageEvent):
         """调用命令"""
