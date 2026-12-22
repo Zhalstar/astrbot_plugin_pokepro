@@ -86,6 +86,11 @@ class LLMService:
         return prompt_template.format(
             username=username,
             user_id=user_id,
+            sender_name=username,
+            sender_id=user_id,
+            target_name="你",
+            target_id=str(raw.get("target_id") or event.get_self_id()),
+            direction="被戳",
             scene="私聊" if private else "群聊",
             action=action,
             suffix=suffix,

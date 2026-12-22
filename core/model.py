@@ -65,12 +65,12 @@ class PokeEvent:
     @property
     def is_self_poked(self) -> bool:
         """是否戳的是机器人自己"""
-        return self.self_id == self.target_id
+        return str(self.self_id) == str(self.target_id)
 
     @property
     def is_self_send(self) -> bool:
         """是否为机器人自己发出的戳"""
-        return self.user_id == self.self_id
+        return str(self.user_id) == str(self.self_id)
 
     @property
     def is_group_poke(self) -> bool:

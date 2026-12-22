@@ -85,6 +85,8 @@ class AntiPokeConfig(ConfigNode):
 class LLMConfig(ConfigNode):
     always_reply: bool
     poke_tool_targets: list[str]
+    read_sent_pokes: bool
+    observe_group_pokes: bool
     weight: int
     template: str
 

@@ -73,17 +73,15 @@ class GetPokeHandler:
         if evt.is_self_send:
             return
 
-        # 冷却机制
+        # 只观察群友互戳时不占用被戳冷却；实际跟戳仍受冷却限制。
+        if not evt.is_self_poked and random.random() >= self.cfg.follow_prob:
+            return
+
         if not self.cooldown.allow(evt.group_id, evt.user_id):
             return
 
-        # 别人被戳则随机跟戳
-        if not evt.is_self_poked and random.random() < self.cfg.follow_prob:
-            await self.sender.event_send(event, target_ids=[evt.target_id], times=1)
-            return
-
-        # 只响应戳自己的戳
         if not evt.is_self_poked:
+            await self.sender.event_send(event, target_ids=[evt.target_id], times=1)
             return
 
         module = random.choices(self._modules, self._weights, k=1)[0]

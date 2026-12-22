@@ -84,6 +84,18 @@
                 "type": "list",
                 "default": []
             },
+            "read_sent_pokes": {
+                "description": "读取主动戳回执",
+                "hint": "模型主动戳人时最多等待 3 秒获取 OneBot 回执。命令、反戳等回执作为当前群或私聊下一次回复的背景，不单独发言。需要 NapCat 上报对应通知。",
+                "type": "bool",
+                "default": true
+            },
+            "observe_group_pokes": {
+                "description": "感知群友互戳",
+                "hint": "被戳监听开启时，将同群最近 120 秒最多 5 条互动带入下一次模型请求。不会单独触发回复。含互动背景的请求会停用工具。原有跟戳概率独立生效。",
+                "type": "bool",
+                "default": true
+            },
             "weight": {
                 "description": "触发权重",
                 "hint": "开启每次都请求 LLM 后，此权重表示只回复文字、不附加互动。例如 LLM 70、反戳 20、QQ 表情 10，即 70% 仅回复、20% 加反戳、10% 加表情。关闭时按原权重抽取一个动作。",
@@ -98,7 +110,7 @@
             "template": {
                 "description": "llm提示模板",
                 "type": "text",
-                "hint": "支持 {username}、{user_id}、{scene}、{action}、{suffix}、{poke_text}。使用 {poke_text} 可包含完整的动作及自定义后缀。",
+                "hint": "被戳回复支持 {username}、{user_id}、{scene}、{action}、{suffix}、{poke_text}、{sender_name}、{sender_id}、{target_name}、{target_id}、{direction}。{poke_text} 包含动作及自定义后缀。主动戳和群友互戳背景会单独提供。",
                 "default": "{username} 戳了你一下, 请你用一句话回复一下, 确保符合人设的同时夹带生气甚至愤怒的情绪, 考虑上下文, 确保通顺不突兀"
             }
         }

@@ -1,5 +1,6 @@
 """Offline regression tests: python -m unittest discover -s tests"""
 
+import asyncio
 import sys
 import unittest
 from importlib.util import module_from_spec, spec_from_file_location
@@ -71,10 +72,15 @@ class PokeTests(unittest.IsolatedAsyncioTestCase):
         event.bot.get_stranger_info = AsyncMock(return_value={"nickname": "小明"})
         event.request_llm = Mock(side_effect=SimpleNamespace)
         cfg = Mock(poke_cd=0, group_poke_cd=0, poke_max_times=1)
-        cfg.llm = SimpleNamespace(always_reply=True, template="", poke_tool_targets=["3"])
+        cfg.llm = SimpleNamespace(
+            always_reply=True, template="", poke_tool_targets=["3"],
+            read_sent_pokes=False, observe_group_pokes=True,
+        )
         cfg.weight_of.side_effect = lambda module: int(module.value == "llm")
         self.bot = object.__new__(plugin.PokeproPlugin)
         self.bot.cfg = cfg
+        self.bot.observations = plugin.PokeObservations()
+        self.addAsyncCleanup(self.bot.terminate)
         self.bot.sender = AsyncMock()
         self.bot.sender.client_send.return_value = 1
         self.handler = plugin.GetPokeHandler(Mock(), cfg, self.bot.sender)
@@ -172,3 +178,115 @@ class PokeTests(unittest.IsolatedAsyncioTestCase):
             self.bot.cfg.llm.poke_tool_targets = targets
             await self.bot.llm_poke_user(self.event, "3")
         self.bot.sender.client_send.assert_not_awaited()
+
+    async def test_group_observation_is_scoped_single_use_and_not_a_reply(self):
+        self.raw.update(group_id=7, target_id=3)
+        self.event.get_group_id.return_value = "7"
+        self.event.is_at_or_wake_command = False
+        self.event.bot.get_group_member_info = AsyncMock(
+            side_effect=lambda group_id, user_id: {"card": {2: "甲", 3: "乙"}[user_id]}
+        )
+        self.bot.cfg.follow_prob = 0
+        self.bot.get_poke_handler = self.handler
+        self.assertEqual([r async for r in self.bot.on_message(self.event)], [])
+        self.event.request_llm.assert_not_called()
+        self.bot.sender.event_send.assert_not_awaited()
+        self.raw["post_type"] = "message"
+        self.event.get_group_id.return_value = "8"
+        self.assertEqual(await self.bot.observations.take(self.event), [])
+        self.event.get_group_id.return_value = "7"
+        self.event.get_self_id.return_value = "11"
+        self.assertEqual(await self.bot.observations.take(self.event), [])
+        self.event.get_self_id.return_value = "1"
+        req = SimpleNamespace(prompt="发生了什么？", system_prompt="人设", func_tool=object())
+        await self.bot.restrict_poke_reply(self.event, req)
+        self.assertIn("甲戳了戳乙的帽子", req.prompt)
+        self.assertNotIn("帽子", req.system_prompt)
+        self.assertIsNone(req.func_tool)
+        self.assertEqual(await self.bot.observations.take(self.event), [])
+
+    async def test_tool_matches_only_its_own_receipt_before_send_returns(self):
+        self.raw.update(post_type="message", group_id=7)
+        self.bot.cfg.llm.read_sent_pokes = True
+        self.event.get_group_id.return_value = "7"
+        req = SimpleNamespace(prompt="戳人", system_prompt="", func_tool=object())
+        await self.bot.restrict_poke_reply(self.event, req)
+        client = self.event.bot
+
+        async def send(*args, **kwargs):
+            kind, receive = client.subscribe.call_args.args
+            self.assertEqual(kind, "notice.notify.poke")
+            raw = dict(self.raw, post_type="notice", user_id=1, target_id=3)
+            await receive(dict(raw, self_id=9, user_id=9))
+            await receive(dict(raw, target_id=4))
+            await receive(dict(raw, group_id=8))
+            await receive(dict(raw, user_id=2))
+            raw["raw_info"] = [
+                {"type": "qq"}, {"type": "nor", "txt": "拍了拍"},
+                {"type": "qq", "nm": "乙"}, {"txt": "的书包"},
+            ]
+            await receive(raw)
+            return 1
+
+        self.bot.sender.client_send.side_effect = send
+        result = await self.bot.llm_poke_user(self.event, "3")
+        self.assertIn("你拍了拍乙的书包", result)
+        self.assertIsNone(req.func_tool)
+        await self.bot.llm_poke_user(self.event, "3")
+        self.bot.sender.client_send.assert_awaited_once()
+        self.bot.observations.watch(client)
+        client.subscribe.assert_called_once()
+        await self.bot.terminate()
+        client.unsubscribe.assert_called_once_with(*client.subscribe.call_args.args)
+
+    async def test_private_receipt_does_not_cross_contacts_or_groups(self):
+        obs = self.bot.observations
+        obs.observe(self.event.bot, dict(self.raw, user_id="1", target_id=3), outgoing=True)
+        self.assertEqual(await obs.take(self.event), [])
+        self.event.get_sender_id.return_value = "3"
+        self.event.get_group_id.return_value = "3"
+        self.assertEqual(await obs.take(self.event), [])
+        self.event.get_group_id.return_value = "0"
+        self.assertEqual(await obs.take(self.event), ["你戳了戳小明的帽子"])
+
+    async def test_timeout_no_fabricated_text_and_failed_send_no_wait(self):
+        obs = self.bot.observations
+        obs.TIMEOUT = 0.01
+        self.bot.cfg.llm.read_sent_pokes = True
+        self.raw["post_type"] = "message"
+        result = await self.bot.llm_poke_user(self.event, "3")
+        self.assertIn("后缀未知", result)
+        self.assertFalse(obs._pending)
+        self.bot.sender.client_send.return_value = 0
+        self.assertIn("0/1", await self.bot.llm_poke_user(self.event, "3"))
+        self.assertFalse(obs._pending)
+
+    async def test_same_target_concurrency_and_cancellation(self):
+        obs = self.bot.observations
+        args = (self.bot.sender, self.event.bot, "1", "", 3, 1)
+        started = asyncio.Event()
+
+        async def send(*args, **kwargs):
+            started.set()
+            return 1
+
+        self.bot.sender.client_send.side_effect = send
+        task = asyncio.create_task(obs.send_and_wait(*args))
+        await asyncio.wait_for(started.wait(), 1)
+        with self.assertRaises(ValueError):
+            await obs.send_and_wait(*args)
+        task.cancel()
+        with self.assertRaises(asyncio.CancelledError):
+            await task
+        self.assertFalse(obs._pending)
+
+    async def test_recent_limit_and_expiration(self):
+        obs = self.bot.observations
+        self.event.get_group_id.return_value = "7"
+        for i in range(7):
+            nodes = [{"type": "qq", "nm": "甲"}, {"type": "qq", "nm": "乙"}, {"txt": str(i)}]
+            obs.observe(self.event.bot, dict(self.raw, group_id=7, target_id=3, raw_info=nodes))
+        self.assertEqual(await obs.take(self.event), [f"甲戳了戳乙{i}" for i in range(2, 7)])
+        obs.observe(self.event.bot, dict(self.raw, group_id=7, target_id=3))
+        obs.TTL = 0
+        self.assertEqual(await obs.take(self.event), [])
