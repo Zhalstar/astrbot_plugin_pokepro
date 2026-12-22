@@ -37,16 +37,21 @@ class GetPokeHandler:
         }
 
         # 构建“可选模块池”
+        self.always_reply = self.cfg.llm.always_reply
         self._modules, self._weights = self._build_response_pool()
 
     def _build_response_pool(self):
         pool = []
-        for module, handler in self.handlers.items():
+        for module in self.handlers:
+            if self.always_reply and module in (PokeModel.BAN, PokeModel.COMMAND):
+                continue
             weight = self.cfg.weight_of(module)
             if weight > 0:
                 pool.append((module, weight))
 
         if not pool:
+            if self.always_reply:
+                return (PokeModel.LLM,), (1,)
             logger.warning("所有响应模块权重均为 0，戳一戳功能已禁用")
             return (), ()
 
@@ -82,15 +87,21 @@ class GetPokeHandler:
             return
 
         module = random.choices(self._modules, self._weights, k=1)[0]
-        logger.debug(f"[戳一戳] 触发响应模块: {module}")
-        handler = self.handlers[module]
+        # 抽中 LLM 表示不追加互动；先交给框架处理模型请求，再执行附加动作。
+        modules = [module]
+        if self.always_reply and module != PokeModel.LLM:
+            modules.insert(0, PokeModel.LLM)
 
-        try:
-            async for msg in handler(event):
-                if msg is not None:
-                    yield msg
-        except Exception as e:
-            logger.error(f"执行戳一戳响应失败: {e}", exc_info=True)
+        for selected in modules:
+            if event.is_stopped():
+                break
+            logger.debug(f"[戳一戳] 触发响应模块: {selected}")
+            try:
+                async for msg in self.handlers[selected](event):
+                    if msg is not None:
+                        yield msg
+            except Exception as e:
+                logger.error(f"执行戳一戳响应失败: {e}", exc_info=True)
 
     # ========== 响应函数 ==========
 
@@ -107,13 +118,12 @@ class GetPokeHandler:
     async def respond_llm(self, event: AiocqhttpMessageEvent):
         """调用llm回复"""
         template = self.cfg.llm.template
-        if not template:
-            logger.info("[戳一戳] llm提示模板为空，跳过llm回复")
-            yield None
-            return
-        prompt = await self.llm.build_prompt(event, template)
-        conversation = await self.llm.get_conversation(event)
-        yield event.request_llm(prompt=prompt, conversation=conversation)
+        if not template or not template.strip():
+            if not self.always_reply:
+                logger.info("[戳一戳] llm提示模板为空，跳过llm回复")
+                return
+            template = "请用一句话自然回应这次戳一戳：{poke_text}"
+        yield await self.llm.request_reply(event, template)
 
     async def respond_face(self, event: AiocqhttpMessageEvent):
         """回复emoji(QQ表情)"""
@@ -168,9 +178,7 @@ class GetPokeHandler:
                 logger.info("[戳一戳] 禁言提示模板为空，跳过llm回复")
                 yield None
                 return
-            prompt = await self.llm.build_prompt(event, template)
-            conversation = await self.llm.get_conversation(event)
-            yield event.request_llm(prompt=prompt, conversation=conversation)
+            yield await self.llm.request_reply(event, template)
 
     async def respond_cmd(self, event: AiocqhttpMessageEvent):
         """调用命令"""

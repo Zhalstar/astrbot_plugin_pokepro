@@ -1,5 +1,11 @@
 # 更新日志
 
+## Unreleased
+
+- LLM 回复会解析 OneBot 戳一戳事件的 `raw_info`，把动作和自定义后缀写入提示词。模板新增 `{user_id}`、`{scene}`、`{action}`、`{suffix}`、`{poke_text}`，原有 `{username}` 模板保持兼容。
+- 新增 `llm.always_reply`。开启后每次通过冷却检查的被戳都会请求 LLM，空模板使用内置提示，再按权重最多附加一种互动；默认关闭，保持原来的随机单选行为。
+- 被戳回复禁用模型工具。主动戳工具 `llm_poke_user` 仅允许管理员消息或具有管理员权限的定时任务使用，升级后需在 `llm.poke_tool_targets` 中明确授权目标 QQ 号。
+
 ## v2.1.6
 
 - 忽略非 aiocqhttp 消息事件，避免 AgentWakeupEvent 进入戳一戳消息处理逻辑。
